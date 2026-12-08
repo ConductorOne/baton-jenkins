@@ -3,6 +3,7 @@ package annotations
 import (
 	"fmt"
 
+	c1zpb "github.com/conductorone/baton-sdk/pb/c1/c1z/v1"
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -84,6 +85,22 @@ func (a *Annotations) Contains(msg proto.Message) bool {
 	return false
 }
 
+func (a *Annotations) ContainsAny(msgs ...proto.Message) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+
+	for _, v := range *a {
+		for _, msg := range msgs {
+			if v.MessageIs(msg) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // Pick checks if the message is in the annotations slice.
 func (a *Annotations) Pick(needle proto.Message) (bool, error) {
 	if needle == nil {
@@ -105,4 +122,38 @@ func (a *Annotations) Pick(needle proto.Message) (bool, error) {
 func (a *Annotations) WithRateLimiting(rateLimit *v2.RateLimitDescription) *Annotations {
 	a.Update(rateLimit)
 	return a
+}
+
+// WithRateLimitWaitReport reports time this connector spent sleeping on rate
+// limits internally while serving the request — e.g. its API client's own
+// client-side throttling or HTTP 429 backoff. Those sleeps happen inside the
+// connector process, invisible to the syncer (which may be across a gRPC or
+// lambda boundary); this annotation is how they reach the rate_limit_wait
+// sync stat. Waits in the syncer process report via ratelimit.ObserveWait
+// instead and must not be double-reported here. No-op if waitMs <= 0.
+func (a *Annotations) WithRateLimitWaitReport(waitMs int64) *Annotations {
+	if waitMs <= 0 {
+		return a
+	}
+	report := &v2.RateLimitWaitReport{}
+	report.SetWaitMs(waitMs)
+	a.Update(report)
+	return a
+}
+
+// NOTE: the store is the only usage of this.
+func GetSyncIdFromAnnotations(annos Annotations) (string, error) {
+	if len(annos) == 0 {
+		return "", nil
+	}
+	syncDetails := &c1zpb.SyncDetails{}
+	ok, err := annos.Pick(syncDetails)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return syncDetails.GetId(), nil
+	}
+
+	return "", nil
 }

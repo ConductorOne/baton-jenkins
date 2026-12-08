@@ -2,33 +2,46 @@ package expand
 
 import (
 	"context"
+	"fmt"
+	"slices"
 
-	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/sync/expand/scc"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
 )
 
+// JSON tags for actions, edges, and nodes are short to minimize size of serialized data when checkpointing
+
+type ActionDescendant struct {
+	EntitlementID string `json:"did"`
+	Shallow       bool   `json:"s"`
+}
+
 type EntitlementGraphAction struct {
-	SourceEntitlementID     string   `json:"source_entitlement_id"`
-	DescendantEntitlementID string   `json:"descendant_entitlement_id"`
-	Shallow                 bool     `json:"shallow"`
-	ResourceTypeIDs         []string `json:"resource_types_ids"`
-	PageToken               string   `json:"page_token"`
+	SourceEntitlementID string             `json:"sid"`
+	Descendants         []ActionDescendant `json:"dsts,omitempty"`
+	ResourceTypeIDs     []string           `json:"rtids"`
+	PageToken           string             `json:"pt"`
+
+	// Legacy per-edge fields, retained for resuming pre-grouping checkpoints.
+	DescendantEntitlementID string `json:"did,omitempty"`
+	Shallow                 bool   `json:"s,omitempty"`
 }
 
 type Edge struct {
-	EdgeID          int      `json:"edge_id"`
-	SourceID        int      `json:"source_id"`
-	DestinationID   int      `json:"destination_id"`
-	IsExpanded      bool     `json:"expanded"`
-	IsShallow       bool     `json:"shallow"`
-	ResourceTypeIDs []string `json:"resource_type_ids"`
+	EdgeID          int      `json:"id"`
+	SourceID        int      `json:"sid"`
+	DestinationID   int      `json:"did"`
+	IsExpanded      bool     `json:"e"`
+	IsShallow       bool     `json:"s"`
+	ResourceTypeIDs []string `json:"rtids"`
 }
 
 // Node represents a list of entitlements. It is the base element of the graph.
 type Node struct {
 	Id             int      `json:"id"`
-	EntitlementIDs []string `json:"entitlementIds"` // List of entitlements.
+	EntitlementIDs []string `json:"eids"` // List of entitlements.
 }
 
 // EntitlementGraph - a directed graph representing the relationships between
@@ -37,16 +50,27 @@ type Node struct {
 // This is because the graph can have cycles, and we address them by reducing
 // _all_ nodes in a cycle into a single node.
 type EntitlementGraph struct {
-	NextNodeID            int                      `json:"next_node_id"`            // Automatically incremented so that each node has a unique ID.
-	NextEdgeID            int                      `json:"next_edge_id"`            // Automatically incremented so that each edge has a unique ID.
-	Nodes                 map[int]Node             `json:"nodes"`                   // The mapping of all node IDs to nodes.
-	EntitlementsToNodes   map[string]int           `json:"entitlements_to_nodes"`   // Internal mapping of entitlements to nodes for quicker lookup.
-	SourcesToDestinations map[int]map[int]int      `json:"sources_to_destinations"` // Internal mapping of outgoing edges by node ID.
-	DestinationsToSources map[int]map[int]int      `json:"destinations_to_sources"` // Internal mapping of incoming edges by node ID.
-	Edges                 map[int]Edge             `json:"edges"`                   // Adjacency list. Source node -> descendant node
-	Loaded                bool                     `json:"loaded"`
-	Depth                 int                      `json:"depth"`
-	Actions               []EntitlementGraphAction `json:"actions"`
+	NextNodeID            int                       `json:"next_node_id"`            // Automatically incremented so that each node has a unique ID.
+	NextEdgeID            int                       `json:"next_edge_id"`            // Automatically incremented so that each edge has a unique ID.
+	Nodes                 map[int]Node              `json:"nodes"`                   // The mapping of all node IDs to nodes.
+	EntitlementsToNodes   map[string]int            `json:"entitlements_to_nodes"`   // Internal mapping of entitlements to nodes for quicker lookup.
+	SourcesToDestinations map[int]map[int]int       `json:"sources_to_destinations"` // Internal mapping of outgoing edges by node ID.
+	DestinationsToSources map[int]map[int]int       `json:"destinations_to_sources"` // Internal mapping of incoming edges by node ID.
+	Edges                 map[int]Edge              `json:"edges"`                   // Adjacency list. Source node -> descendant node
+	Loaded                bool                      `json:"loaded"`
+	Depth                 int                       `json:"depth"`
+	Actions               []*EntitlementGraphAction `json:"actions"`
+	HasNoCycles           bool                      `json:"has_no_cycles"`
+	ExpansionPlan         *EntitlementGraphPlan     `json:"plan,omitempty"`
+	ExpansionMetrics      *EntitlementGraphMetrics  `json:"metrics,omitempty"`
+}
+
+type EntitlementGraphMetrics struct {
+	Algorithm               string `json:"algorithm"`
+	ProjectionRowsBuilt     int64  `json:"projection_rows_built"`
+	NodesReduced            int64  `json:"nodes_reduced"`
+	DestinationEntitlements int64  `json:"destination_entitlements"`
+	DirtyGrantsWritten      int64  `json:"dirty_grants_written"`
 }
 
 func NewEntitlementGraph(_ context.Context) *EntitlementGraph {
@@ -56,6 +80,7 @@ func NewEntitlementGraph(_ context.Context) *EntitlementGraph {
 		EntitlementsToNodes:   make(map[string]int),
 		Nodes:                 make(map[int]Node),
 		SourcesToDestinations: make(map[int]map[int]int),
+		HasNoCycles:           false,
 	}
 }
 
@@ -79,6 +104,111 @@ func (g *EntitlementGraph) IsExpanded() bool {
 		}
 	}
 	return true
+}
+
+// MarkExpansionComplete records that every edge has been evaluated and the
+// graph passed cycle detection. Persisted graphs must carry these facts so the
+// next expansion can safely treat them as completed bases.
+func (g *EntitlementGraph) MarkExpansionComplete() {
+	for edgeID, edge := range g.Edges {
+		edge.IsExpanded = true
+		g.Edges[edgeID] = edge
+	}
+	g.HasNoCycles = true
+	g.Actions = nil
+}
+
+// ValidateCompleted checks the durable facts required before a graph may be
+// reused as an incremental-expansion base.
+func (g *EntitlementGraph) ValidateCompleted() error {
+	if g == nil {
+		return fmt.Errorf("graph is nil")
+	}
+	if !g.Loaded {
+		return fmt.Errorf("graph is not fully loaded")
+	}
+	if !g.HasNoCycles {
+		return fmt.Errorf("graph has not completed cycle detection")
+	}
+	if !g.IsExpanded() {
+		return fmt.Errorf("graph has unexpanded edges")
+	}
+	maxNodeID := 0
+	for nodeID, node := range g.Nodes {
+		if nodeID > maxNodeID {
+			maxNodeID = nodeID
+		}
+		if node.Id != nodeID {
+			return fmt.Errorf("node map key %d does not match node id %d", nodeID, node.Id)
+		}
+		for _, entitlementID := range node.EntitlementIDs {
+			if got, ok := g.EntitlementsToNodes[entitlementID]; !ok || got != nodeID {
+				return fmt.Errorf("entitlement %q does not map back to node %d", entitlementID, nodeID)
+			}
+		}
+	}
+	if g.NextNodeID < maxNodeID {
+		return fmt.Errorf("next node id %d is below existing maximum %d", g.NextNodeID, maxNodeID)
+	}
+	for entitlementID, nodeID := range g.EntitlementsToNodes {
+		node, ok := g.Nodes[nodeID]
+		if !ok || !slices.Contains(node.EntitlementIDs, entitlementID) {
+			return fmt.Errorf("entitlement map entry %q points to inconsistent node %d", entitlementID, nodeID)
+		}
+	}
+	maxEdgeID := 0
+	for edgeID, edge := range g.Edges {
+		if edgeID > maxEdgeID {
+			maxEdgeID = edgeID
+		}
+		if edge.EdgeID != edgeID {
+			return fmt.Errorf("edge map key %d does not match edge id %d", edgeID, edge.EdgeID)
+		}
+		if _, ok := g.Nodes[edge.SourceID]; !ok {
+			return fmt.Errorf("edge %d has missing source node %d", edgeID, edge.SourceID)
+		}
+		if _, ok := g.Nodes[edge.DestinationID]; !ok {
+			return fmt.Errorf("edge %d has missing destination node %d", edgeID, edge.DestinationID)
+		}
+		if got := g.SourcesToDestinations[edge.SourceID][edge.DestinationID]; got != edgeID {
+			return fmt.Errorf("edge %d missing from source adjacency", edgeID)
+		}
+		if got := g.DestinationsToSources[edge.DestinationID][edge.SourceID]; got != edgeID {
+			return fmt.Errorf("edge %d missing from destination adjacency", edgeID)
+		}
+	}
+	if g.NextEdgeID < maxEdgeID {
+		return fmt.Errorf("next edge id %d is below existing maximum %d", g.NextEdgeID, maxEdgeID)
+	}
+	for sourceID, destinations := range g.SourcesToDestinations {
+		for destinationID, edgeID := range destinations {
+			edge, ok := g.Edges[edgeID]
+			if !ok || edge.SourceID != sourceID || edge.DestinationID != destinationID {
+				return fmt.Errorf("source adjacency %d->%d points to inconsistent edge %d", sourceID, destinationID, edgeID)
+			}
+		}
+	}
+	for destinationID, sources := range g.DestinationsToSources {
+		for sourceID, edgeID := range sources {
+			edge, ok := g.Edges[edgeID]
+			if !ok || edge.SourceID != sourceID || edge.DestinationID != destinationID {
+				return fmt.Errorf("destination adjacency %d<-%d points to inconsistent edge %d", destinationID, sourceID, edgeID)
+			}
+		}
+	}
+	return nil
+}
+
+// HasCollapsedCycles reports whether full expansion collapsed an SCC into a
+// multi-entitlement node. Such a graph no longer records its internal edges,
+// so it cannot safely detect an edge removal that splits the SCC.
+func (g *EntitlementGraph) HasCollapsedCycles() bool {
+	for _, node := range g.Nodes {
+		if len(node.EntitlementIDs) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // IsEntitlementExpanded returns true if all the outgoing edges for the given entitlement have been expanded.
@@ -133,9 +263,9 @@ func (g *EntitlementGraph) GetDescendantEntitlements(entitlementID string) map[s
 	if destinations, ok := g.SourcesToDestinations[node.Id]; ok {
 		for destinationID, edgeID := range destinations {
 			if destination, ok := g.Nodes[destinationID]; ok {
-				for _, entitlementID := range destination.EntitlementIDs {
+				for _, e := range destination.EntitlementIDs {
 					if edge, ok := g.Edges[edgeID]; ok {
-						entitlementsToEdges[entitlementID] = &edge
+						entitlementsToEdges[e] = &edge
 					}
 				}
 			}
@@ -148,26 +278,29 @@ func (g *EntitlementGraph) HasEntitlement(entitlementID string) bool {
 	return g.GetNode(entitlementID) != nil
 }
 
-// AddEntitlement - add an entitlement's ID as an unconnected node in the graph.
-func (g *EntitlementGraph) AddEntitlement(entitlement *v2.Entitlement) {
+// AddEntitlementID adds an entitlement ID as an unconnected node in the graph.
+func (g *EntitlementGraph) AddEntitlementID(entitlementID string) {
+	if entitlementID == "" {
+		return
+	}
+
 	// If the entitlement is already in the graph, fail silently.
-	found := g.GetNode(entitlement.Id)
+	found := g.GetNode(entitlementID)
 	if found != nil {
 		return
 	}
+	g.HasNoCycles = false // Reset this since we're changing the graph.
 
 	// Start at 1 in case we don't initialize something and try to get node 0.
 	g.NextNodeID++
 
-	// Create a new node.
 	node := Node{
 		Id:             g.NextNodeID,
-		EntitlementIDs: []string{entitlement.Id},
+		EntitlementIDs: []string{entitlementID},
 	}
 
-	// Add the node to the data structures.
 	g.Nodes[node.Id] = node
-	g.EntitlementsToNodes[entitlement.Id] = node.Id
+	g.EntitlementsToNodes[entitlementID] = node.Id
 }
 
 // GetEntitlements returns a combined list of _all_ entitlements from all nodes.
@@ -234,10 +367,43 @@ func (g *EntitlementGraph) AddEdge(
 	}
 
 	if destinations, ok := g.SourcesToDestinations[srcNode.Id]; ok {
-		if _, ok = destinations[dstNode.Id]; ok {
-			// TODO: just do nothing? it's probably a mistake if we're adding the same edge twice
+		if edgeID, ok := destinations[dstNode.Id]; ok {
+			// A duplicate (src, dst) edge from the datasource. Fold the
+			// specs deterministically instead of keeping whichever the
+			// engine-dependent pagination order delivered first — the two
+			// engines can iterate pending expansions in different orders,
+			// and a first-wins rule would let them build different graphs
+			// from identical connector data. Union semantics match
+			// fixCycle's edge merge: any deep edge makes the pair deep
+			// (deep admits strictly more), and any unfiltered edge makes
+			// the pair unfiltered (an empty filter means match-all, so
+			// set-unioning across it would narrow it).
+			existing := g.Edges[edgeID]
+			changed := false
+			if existing.IsShallow && !isShallow {
+				existing.IsShallow = false
+				changed = true
+			}
+			switch {
+			case len(existing.ResourceTypeIDs) == 0:
+				// Already unfiltered; nothing wider exists.
+			case len(resourceTypeIDs) == 0:
+				existing.ResourceTypeIDs = nil
+				changed = true
+			default:
+				merged := mapset.NewThreadUnsafeSet[string](existing.ResourceTypeIDs...)
+				before := merged.Cardinality()
+				merged.Append(resourceTypeIDs...)
+				if merged.Cardinality() != before {
+					existing.ResourceTypeIDs = merged.ToSlice()
+					changed = true
+				}
+			}
+			if changed {
+				g.Edges[edgeID] = existing
+			}
 			ctxzap.Extract(ctx).Warn(
-				"duplicate edge from datasource",
+				"duplicate edge from datasource; merged specs (deep-wins, unfiltered-wins)",
 				zap.String("src_entitlement_id", srcEntitlementID),
 				zap.String("dst_entitlement_id", dstEntitlementID),
 				zap.Bool("shallow", isShallow),
@@ -251,19 +417,21 @@ func (g *EntitlementGraph) AddEdge(
 
 	if sources, ok := g.DestinationsToSources[dstNode.Id]; ok {
 		if _, ok = sources[srcNode.Id]; ok {
-			// TODO: just do nothing? it's probably a mistake if we're adding the same edge twice
+			// Unreachable when the maps are consistent (the
+			// SourcesToDestinations check above already handled the
+			// duplicate), kept as a guard against map divergence.
 			ctxzap.Extract(ctx).Warn(
-				"duplicate edge from datasource",
+				"duplicate edge from datasource (reverse map only)",
 				zap.String("src_entitlement_id", srcEntitlementID),
 				zap.String("dst_entitlement_id", dstEntitlementID),
-				zap.Bool("shallow", isShallow),
-				zap.Strings("resource_type_ids", resourceTypeIDs),
 			)
 			return nil
 		}
 	} else {
 		g.DestinationsToSources[dstNode.Id] = make(map[int]int)
 	}
+
+	g.HasNoCycles = false // Reset this since we're changing the graph.
 
 	// Start at 1 in case we don't initialize something and try to get edge 0.
 	g.NextEdgeID++
@@ -280,4 +448,80 @@ func (g *EntitlementGraph) AddEdge(
 	g.SourcesToDestinations[srcNode.Id][dstNode.Id] = edge.EdgeID
 	g.DestinationsToSources[dstNode.Id][srcNode.Id] = edge.EdgeID
 	return nil
+}
+
+func (g *EntitlementGraph) DeleteEdge(ctx context.Context, srcEntitlementID string, dstEntitlementID string) error {
+	srcNode := g.GetNode(srcEntitlementID)
+	if srcNode == nil {
+		return ErrNoEntitlement
+	}
+	dstNode := g.GetNode(dstEntitlementID)
+	if dstNode == nil {
+		return ErrNoEntitlement
+	}
+
+	if destinations, ok := g.SourcesToDestinations[srcNode.Id]; ok {
+		if edgeID, ok := destinations[dstNode.Id]; ok {
+			delete(destinations, dstNode.Id)
+			delete(g.DestinationsToSources[dstNode.Id], srcNode.Id)
+			delete(g.Edges, edgeID)
+			return nil
+		}
+	}
+	return nil
+}
+
+// toAdjacency builds an adjacency map for SCC. If nodesSubset is non-nil, only
+// include those nodes (and edges between them). Always include all nodes in the
+// subset as keys, even if they have zero outgoing edges.
+// toAdjacency removed: use SCC via scc.Source on EntitlementGraph
+
+var _ scc.Source = (*EntitlementGraph)(nil)
+
+// ForEachNode implements scc.Source iteration over nodes (including isolated nodes).
+// It does not import scc; matching the method names/signatures is sufficient.
+func (g *EntitlementGraph) ForEachNode(fn func(id int) bool) {
+	for id := range g.Nodes {
+		if !fn(id) {
+			return
+		}
+	}
+}
+
+// ForEachEdgeFrom implements scc.Source iteration of outgoing edges for src.
+// It enumerates unique destination node IDs.
+func (g *EntitlementGraph) ForEachEdgeFrom(src int, fn func(dst int) bool) {
+	if dsts, ok := g.SourcesToDestinations[src]; ok {
+		for dst := range dsts {
+			if !fn(dst) {
+				return
+			}
+		}
+	}
+}
+
+// reachableFrom computes the set of node IDs reachable from start over
+// SourcesToDestinations using an iterative BFS.
+func (g *EntitlementGraph) reachableFrom(start int) map[int]struct{} {
+	if _, ok := g.Nodes[start]; !ok {
+		return nil
+	}
+	visited := make(map[int]struct{}, 16)
+	queue := make([]int, 0, 16)
+	queue = append(queue, start)
+	visited[start] = struct{}{}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		if nbrs, ok := g.SourcesToDestinations[u]; ok {
+			for v := range nbrs {
+				if _, seen := visited[v]; seen {
+					continue
+				}
+				visited[v] = struct{}{}
+				queue = append(queue, v)
+			}
+		}
+	}
+	return visited
 }

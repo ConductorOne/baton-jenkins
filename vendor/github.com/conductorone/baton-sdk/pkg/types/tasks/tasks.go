@@ -24,6 +24,8 @@ func (tt TaskType) String() string {
 		return "delete_resource"
 	case RotateCredentialsType:
 		return "rotate_credential"
+	case IssueCredentialType:
+		return "issue_credential"
 	case CreateTicketType:
 		return "create_ticket"
 	case ListTicketSchemasType:
@@ -36,20 +38,34 @@ func (tt TaskType) String() string {
 		return "list_resource_types"
 	case ListResourcesType:
 		return "list_resources"
+	case GetResourceType:
+		return "get_resource"
 	case ListEntitlementsType:
 		return "list_entitlements"
+	case ListStaticEntitlementsType:
+		return "list_static_entitlements"
 	case ListGrantsType:
 		return "list_grants"
 	case GetMetadataType:
 		return "get_metadata"
 	case ListEventsType:
 		return "list_events"
+	case ListEventFeedsType:
+		return "list_event_feeds"
 	case StartDebugging:
 		return "set_log_file_event"
 	case BulkCreateTicketsType:
 		return "bulk_create_tickets"
 	case BulkGetTicketsType:
 		return "bulk_get_tickets"
+	case ActionListSchemasType:
+		return "list_action_schemas"
+	case ActionGetSchemaType:
+		return "get_action_schema"
+	case ActionInvokeType:
+		return "invoke_action"
+	case ActionStatusType:
+		return "action_status"
 	default:
 		return "unknown"
 	}
@@ -73,11 +89,20 @@ const (
 	GetTicketSchemaType
 	ListResourceTypesType
 	ListResourcesType
+	GetResourceType
 	ListEntitlementsType
 	ListGrantsType
 	GetMetadataType
 	ListEventsType
+	ListEventFeedsType
 	StartDebugging
 	BulkCreateTicketsType
 	BulkGetTicketsType
+	ActionListSchemasType
+	ActionGetSchemaType
+	ActionInvokeType
+	ActionStatusType
+	_ // was CreateSyncDiff; placeholder pins the ordinals below to their released values
+	ListStaticEntitlementsType
+	IssueCredentialType
 )
